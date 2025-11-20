@@ -192,6 +192,44 @@ class FrappeService {
     }
   }
 
+  // Item Price operations
+  async createItemPrice(priceData: any) {
+    this.checkEnabled();
+    try {
+      const response = await this.client.post('/api/resource/Item Price', priceData);
+      return response.data.data;
+    } catch (error: any) {
+      console.error('Frappe API error creating item price:', error.message);
+      throw error;
+    }
+  }
+
+  async updateItemPrice(itemCode: string, priceData: any) {
+    this.checkEnabled();
+    try {
+      // First try to find existing Item Price
+      const response = await this.client.get('/api/resource/Item Price', {
+        params: {
+          filters: JSON.stringify([['item_code', '=', itemCode]]),
+          limit_page_length: 1,
+        },
+      });
+      
+      if (response.data.data && response.data.data.length > 0) {
+        // Update existing Item Price
+        const priceName = response.data.data[0].name;
+        const updateResponse = await this.client.put(`/api/resource/Item Price/${priceName}`, priceData);
+        return updateResponse.data.data;
+      } else {
+        // No existing Item Price found, throw error
+        throw new Error(`Item Price not found for item ${itemCode}`);
+      }
+    } catch (error: any) {
+      console.error('Frappe API error updating item price:', error.message);
+      throw error;
+    }
+  }
+
   // Sales Order operations
   async getSalesOrders() {
     this.checkEnabled();
@@ -302,6 +340,47 @@ class FrappeService {
       return response.data.data;
     } catch (error: any) {
       console.error('Frappe API error:', error.message);
+      throw error;
+    }
+  }
+
+  // Clothes DocType operations (custom)
+  async createClothes(clothesData: any) {
+    this.checkEnabled();
+    try {
+      const response = await this.client.post('/api/resource/clothes', clothesData);
+      return response.data.data;
+    } catch (error: any) {
+      console.error('Frappe API error creating clothes:', error.message);
+      throw error;
+    }
+  }
+
+  async getClothes(itemCode?: string) {
+    this.checkEnabled();
+    try {
+      const params: any = {
+        fields: JSON.stringify(['name', 'item', 'color', 'size', 'fabric', 'pattern', 'gender']),
+        limit_page_length: 999,
+      };
+      if (itemCode) {
+        params.filters = JSON.stringify([['item', '=', itemCode]]);
+      }
+      const response = await this.client.get('/api/resource/clothes', { params });
+      return response.data.data;
+    } catch (error: any) {
+      console.error('Frappe API error fetching clothes:', error.message);
+      throw error;
+    }
+  }
+
+  async updateClothes(name: string, clothesData: any) {
+    this.checkEnabled();
+    try {
+      const response = await this.client.put(`/api/resource/clothes/${name}`, clothesData);
+      return response.data.data;
+    } catch (error: any) {
+      console.error('Frappe API error updating clothes:', error.message);
       throw error;
     }
   }

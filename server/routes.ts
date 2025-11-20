@@ -168,79 +168,153 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/products", async (req, res) => {
     try {
-      const parsed = insertProductSchema.safeParse(req.body);
-      if (!parsed.success) {
-        const error = fromZodError(parsed.error);
-        return res.status(400).json({ error: error.message });
-      }
+      const { frappeService } = await import('./frappe-service');
+
+      // Helper to normalize numbers from UI (e.g. "$ 5,000" -> 5000)
+      const toNumber = (v: any) =>
+        v == null ? 0 : Number(String(v).replace(/[^\d.-]/g, '') || 0);
+
+      const {
+        productName,
+        sku,
+        description,
+        category,
+        brand,
+        price,
+        costPrice,
+        stockQuantity,
+        warehouse,
+        color,
+        size,
+        fabric,
+        pattern,
+        gender
+      } = req.body;
 
       // Check if SKU already exists
-      const existing = await storage.getProductBySKU(parsed.data.sku);
+      const existing = await storage.getProductBySKU(sku);
       if (existing) {
         return res.status(400).json({ error: "Product with this SKU already exists" });
       }
 
-      const product = await storage.createProduct(parsed.data);
+      if (frappeService.isEnabled()) {
+        // 1) Create Item in ERPNext
+        const itemPayload = {
+          item_code: sku,
+          item_name: productName,
+          description: description || '',
+          stock_uom: 'Nos',
+          item_group: category || 'Products',
+          brand: brand || undefined,
+          is_stock_item: 1,
+          has_variants: 0,
+          standard_rate: toNumber(costPrice) || undefined,
+        };
+        const item = await frappeService.createItem(itemPayload);
 
-      // Record purchase profit/loss in accounts table
-      if (parsed.data.costPrice && parsed.data.stockQuantity > 0) {
-        const sellingPrice = parseFloat(parsed.data.price.toString());
-        const costPrice = parseFloat(parsed.data.costPrice.toString());
-        const quantity = parsed.data.stockQuantity;
+        // 2) Create Item Price (Standard Selling)
+        await frappeService.createItemPrice({
+          item_code: sku,
+          price_list: 'Standard Selling',
+          price_list_rate: toNumber(price),
+        });
 
-        const difference = sellingPrice - costPrice;
-        const totalDifference = difference * quantity;
-
-        const currentDate = new Date();
-        const fiscalYear = currentDate.getFullYear();
-        const fiscalMonth = currentDate.getMonth() + 1;
-        const fiscalQuarter = Math.ceil(fiscalMonth / 3);
-
-        if (difference > 0) {
-          // Potential profit (selling price > cost price)
-          await db.insert(accounts).values({
-            id: nanoid(),
-            transactionType: "purchase",
-            referenceId: product.id,
-            referenceNumber: product.sku,
-            revenue: "0.00",
-            cost: (costPrice * quantity).toFixed(2),
-            profit: totalDifference.toFixed(2),
-            productId: product.id,
-            productName: product.productName,
-            category: product.category,
-            quantity: quantity,
-            notes: `Purchase with potential profit of $${difference.toFixed(2)} per unit`,
-            fiscalYear,
-            fiscalMonth,
-            fiscalQuarter,
-          });
-        } else if (difference < 0) {
-          // Potential loss (selling price < cost price)
-          await db.insert(accounts).values({
-            id: nanoid(),
-            transactionType: "purchase",
-            referenceId: product.id,
-            referenceNumber: product.sku,
-            revenue: "0.00",
-            cost: (costPrice * quantity).toFixed(2),
-            profit: totalDifference.toFixed(2), // This will be negative
-            productId: product.id,
-            productName: product.productName,
-            category: product.category,
-            quantity: quantity,
-            notes: `Purchase with potential loss of $${Math.abs(difference).toFixed(2)} per unit`,
-            fiscalYear,
-            fiscalMonth,
-            fiscalQuarter,
-          });
+        // 3) Optional stock entry (Material Receipt) if qty > 0 and warehouse provided
+        const qtyNum = toNumber(stockQuantity);
+        if (qtyNum > 0 && warehouse) {
+          try {
+            const companyResp = await frappeService.client.get('/api/resource/Company', {
+              params: { fields: JSON.stringify(['name']), limit_page_length: 1 },
+            });
+            const company = companyResp.data?.data?.[0]?.name;
+            if (company) {
+              await frappeService.createStockEntry({
+                company,
+                stock_entry_type: 'Material Receipt',
+                posting_date: new Date().toISOString().slice(0, 10),
+                items: [{
+                  item_code: sku,
+                  t_warehouse: warehouse,
+                  qty: qtyNum,
+                  basic_rate: toNumber(costPrice) || toNumber(price) || 0,
+                }],
+              });
+            }
+          } catch (seErr: any) {
+            console.warn('Stock Entry creation failed:', seErr?.message);
+          }
         }
+
+        // 4) Create clothes variant record
+        try {
+          await frappeService.createClothes({
+            item: item.name,
+            color: color || 'N/A',
+            size: size || 'N/A',
+            fabric: fabric || null,
+            pattern: pattern || null,
+            gender: gender || 'Unisex',
+          });
+        } catch (clothesErr: any) {
+          console.warn('Clothes record creation failed:', clothesErr?.message);
+        }
+
+        // Also save to local database
+        const product = await storage.createProduct({
+          productName,
+          sku,
+          description: description || '',
+          category: category || 'Products',
+          brand: brand || 'Unknown',
+          color: color || 'N/A',
+          size: size || 'N/A',
+          fabric: fabric || null,
+          pattern: pattern || null,
+          gender: gender || 'Unisex',
+          price: toNumber(price).toFixed(2),
+          costPrice: toNumber(costPrice).toFixed(2),
+          stockQuantity: qtyNum,
+          warehouse: warehouse || null,
+          productImage: item.image,
+          galleryImages: null,
+          isFeatured: false,
+          launchDate: null,
+          rating: null,
+          tags: null,
+        });
+
+        console.log('Product created successfully in ERPNext and local DB:', product.sku);
+        return res.status(201).json(product);
       }
+
+      // ERPNext disabled → local DB only
+      const product = await storage.createProduct({
+        productName,
+        sku,
+        description: description || '',
+        category: category || 'Products',
+        brand: brand || 'Unknown',
+        color: color || 'N/A',
+        size: size || 'N/A',
+        fabric: fabric || null,
+        pattern: pattern || null,
+        gender: gender || 'Unisex',
+        price: toNumber(price).toFixed(2),
+        costPrice: toNumber(costPrice).toFixed(2),
+        stockQuantity: toNumber(stockQuantity),
+        warehouse: warehouse || null,
+        galleryImages: null,
+        isFeatured: false,
+        launchDate: null,
+        rating: null,
+        tags: null,
+      });
 
       res.status(201).json(product);
     } catch (error: any) {
       console.error("Error creating product:", error);
-      res.status(500).json({ error: "Failed to create product" });
+      const errorMessage = error?.message || error?.toString() || "Failed to create product";
+      res.status(500).json({ error: errorMessage });
     }
   });
 
